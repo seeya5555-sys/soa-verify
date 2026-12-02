@@ -158,7 +158,8 @@ def cmd_verify(a):
                      if l.get("RJT_YN") == "Y" and l.get("STATUS2") == "Y"
                      and (l.get("STATUS_RMK2") or "").strip() and l.get("CFM_YN") != "Y"
                      and R._is_amount_reject(l.get("RJT_RMK"))]
-            pending = [l for l in all_lines if l.get("CFM_YN") != "Y" and l.get("RJT_YN") != "Y"] + resub
+            pending = [l for l in all_lines if l.get("CFM_YN") != "Y" and l.get("RJT_YN") != "Y"
+                       and not str(l.get("RJT_RMK") or "").startswith(R.HOLD_MARK)] + resub   # 2차 '사람확인필요' 줄은 다시 컨펌하지 않음
             print(f"  ── {sx} ({r.get('SL_DM')}) lines {len(all_lines)} · to check {len(pending)}")
             R.prefetch_line_pdfs(sx, pending)
             cfm, flags = [], []

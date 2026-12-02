@@ -155,6 +155,23 @@ class E2E(unittest.TestCase):
         self.assertNotEqual(fake.lines["0002"]["CFM_YN"], "Y")                       # never confirmed without an invoice
         self.assert_allowed(fake)
 
+    def test_stage1_never_reconfirms_stage2_hold_line(self):
+        # 2차가 리젝 체크 없이 '사람확인필요' 리마크만 남긴 줄은 1차가 다시 컨펌(=리마크 삭제)하면 안 됨
+        hold = "사람확인필요: 070310 Cat-II AOR but no matching Fund Request"
+        fake = FakeSvms([line("0001", SOA_TP="A", RJT_RMK=hold), line("0002", SOA_TP="A")])
+        rc, out = self.run_cli(fake, "verify", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([s["SX_SEQ"] for s in fake.saves], ["0002"])
+        self.assertEqual((fake.lines["0001"]["CFM_YN"], fake.lines["0001"]["RJT_RMK"]), ("N", hold))
+
+    def test_stage2_070310_category(self):
+        fake = FakeSvms([line("0001", EXP_CD="070310", SOA_OPEX_TP="O"), line("0002", EXP_CD="070310", SOA_OPEX_TP="P")])
+        rc, out = self.run_cli(fake, "stage2", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")
+        self.assertEqual(rc, 0, out); self.assert_allowed(fake)
+        self.assertIn("SP_GET_OPEX", {c[1] for c in fake.calls})                    # Fund Request category lookup
+        self.assertEqual([s["SX_SEQ"] for s in fake.saves], ["0001"])
+        self.assertEqual(fake.lines["0001"]["RJT_RMK"], 'Category is "Pre-delivery"')
+
     def test_cleanup_only_touches_confirmed_lines_with_leftover_remark(self):
         fake = FakeSvms([line("0001", CFM_YN="Y", RJT_RMK="Cost no match - old"), line("0002", RJT_YN="Y", RJT_RMK="keep")])
         rc, out = self.run_cli(fake, "cleanup", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")

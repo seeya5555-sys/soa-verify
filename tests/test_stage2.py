@@ -15,51 +15,51 @@ def boom(a):
 
 
 class T(unittest.TestCase):
-    def test_tko_070310_opex_rejected_inps_s0069(self):
-        # 재현: 선박인수비용(070310) U.W.I 7,600 USD — 070310·Cat-II OPEX, 비용청구 없음
-        l = {"SX_SEQ": "0069", "SOA_TP": "D", "EXP_CD": "070310", "SOA_OPEX_TP": "O", "CFM_YN": "Y", "RJT_YN": "N",
-             "SOA_AMT": 7600, "AMT_USD": 7600, "SOA_CUR_CD": "USD", "REF_NO": None}
+    def test_tko_070310_opex_no_fund_request_rejected(self):
+        # 070310(선박인수비용)·Cat-II OPEX·비용청구 없음 → Pre-delivery 리젝
+        l = {"SX_SEQ": "0001", "SOA_TP": "D", "EXP_CD": "070310", "SOA_OPEX_TP": "O", "CFM_YN": "Y", "RJT_YN": "N",
+             "SOA_AMT": 1000, "AMT_USD": 1000, "SOA_CUR_CD": "USD", "REF_NO": None}
         tko = S2.tko_judge(l, [])
         self.assertEqual(tko, ("M", 'Category is "Pre-delivery"'))
         v, key, note, rmk = S2.judge_line(l, lk, "05", aordoc=S2.tko_merge(None, tko))
         self.assertEqual((v, rmk), ("reject", 'Category is "Pre-delivery"'))
 
     def test_tko_rules_v2(self):
-        AORFR = {"DEPT_CD": "T", "OPEX_TP": "A", "OPEX_TP_D": "A", "REF_NO": "ABCDCA2605120001", "AMT": 19949, "STATUS": "D"}
-        PREFR = {"DEPT_CD": "T", "OPEX_TP": "P", "OPEX_TP_D": "R", "REF_NO": "ABCDCA2603310001", "AMT": 42156, "STATUS": "C"}
+        AORFR = {"DEPT_CD": "T", "OPEX_TP": "A", "OPEX_TP_D": "A", "REF_NO": "ABCDCA2605120001", "AMT": 2000, "STATUS": "D"}
+        PREFR = {"DEPT_CD": "T", "OPEX_TP": "P", "OPEX_TP_D": "R", "REF_NO": "ABCDCA2603310001", "AMT": 3000, "STATUS": "C"}
         CREW = {"DEPT_CD": "C", "OPEX_TP": "A", "OPEX_TP_D": "A", "REF_NO": "X", "AMT": 500}
         base = {"SOA_TP": "D", "EXP_CD": "070310", "SOA_CUR_CD": "USD"}
         j = S2.tko_judge
         # ① OPEX 는 절대 불가 — 정답은 비용청구 카테고리로
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=42156), [PREFR])[0], "M")
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=19949), [AORFR]), ("N", 'Category is "AOR"'))
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=3000), [PREFR])[0], "M")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=2000), [AORFR]), ("N", 'Category is "AOR"'))
         # ② AOR: T-A-A 비용청구(AOR 번호 우선, STATUS 무관) 있으면 통과
-        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=19949), [AORFR]))
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=2000), [AORFR]))
         # 올마이트 12-02: 번호 일치·금액 다름 / 번호 있는데 비용청구 없음 → 사람확인(금액으로 덮지 않음)
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=7345), [AORFR])[0], "Q")
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2699990001", AMT_USD=19949), [AORFR])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=500), [AORFR])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2699990001", AMT_USD=2000), [AORFR])[0], "Q")
         # 번호 없이 동액 AOR 비용청구 여러 건 → 사람확인
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=19949), [AORFR, dict(AORFR, REF_NO="ABCDCA2601010001")])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=2000), [AORFR, dict(AORFR, REF_NO="ABCDCA2601010001")])[0], "Q")
         # 크레딧은 금액 매칭 안 함(비용청구 없음 취급)
-        self.assertEqual(S2.fr_matches(dict(base, AMT_USD=-19949, SOA_AMT=-19949), [AORFR]), ("none", []))
-        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", AMT_USD=19949), [AORFR]))
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=42156), [PREFR])[0], "M")
+        self.assertEqual(S2.fr_matches(dict(base, AMT_USD=-2000, SOA_AMT=-2000), [AORFR]), ("none", []))
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", AMT_USD=2000), [AORFR]))
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=3000), [PREFR])[0], "M")
         q = j(dict(base, SOA_OPEX_TP="A", AMT_USD=123), [AORFR])            # 매칭 없음(묶음 비용청구 가능) → 사람확인
         self.assertEqual(q[0], "Q"); self.assertTrue(q[1].startswith("사람확인필요"))
         # ③ Pre-delivery: T-P 비용청구 또는 비용청구 없음이면 통과, T-A-A 면 Category is "AOR"
-        self.assertIsNone(j(dict(base, SOA_OPEX_TP="P", AMT_USD=42156), [PREFR]))
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="P", AMT_USD=3000), [PREFR]))
         self.assertIsNone(j(dict(base, SOA_OPEX_TP="P", AMT_USD=1), [AORFR]))
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="P", AMT_USD=19949), [AORFR]), ("N", 'Category is "AOR"'))
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="P", AMT_USD=2000), [AORFR]), ("N", 'Category is "AOR"'))
         # 크레딧·빈 Cat-II·Asset/다른 코드
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", SOA_AMT=-5422.28, SOA_CUR_CD="SGD", AMT_USD=-4247.32), [])[0], "M")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", SOA_AMT=-50, SOA_CUR_CD="SGD", AMT_USD=-40), [])[0], "M")
         self.assertEqual(j(dict(base, SOA_OPEX_TP=None, AMT_USD=5), [])[0], "M")
         self.assertIsNone(j(dict(base, SOA_TP="A", SOA_OPEX_TP="O"), []))
         self.assertIsNone(j({"SOA_TP": "D", "EXP_CD": "070309", "SOA_OPEX_TP": "O"}, []))
         # 카테고리 불명확(Crew AOR·섞임) → 사람확인
         self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=500), [CREW])[0], "Q")
-        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=19949), [AORFR, dict(PREFR, AMT=19949)])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=2000), [AORFR, dict(PREFR, AMT=2000)])[0], "Q")
         # 비USD 라인은 SOA_AMT 로 금액 매칭 안 함(환산액만)
-        self.assertEqual(S2.fr_matches(dict(base, SOA_CUR_CD="SGD", SOA_AMT=19949, AMT_USD=15000), [AORFR]), ("none", []))
+        self.assertEqual(S2.fr_matches(dict(base, SOA_CUR_CD="SGD", SOA_AMT=2000, AMT_USD=1500), [AORFR]), ("none", []))
 
     def test_tko_fr_response_guard_and_replace(self):
         orig = S2.select
