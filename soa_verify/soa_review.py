@@ -138,6 +138,8 @@ def my_vessels():
             owner[v] = None
     return owner
 
+HOLD_MARK = "사람확인필요"
+
 def confirm_line(sx, seq):
     return save("PKG_CO_SLIP_EX", "SP_SET_SOA_D_STATUS",
                 {"SX_CD": sx, "SX_SEQ": seq, "CFM_YN": "Y", "RJT_YN": "N",
@@ -243,9 +245,37 @@ def _invoice_text(paths):
             pass
     return txt
 
+
+
+
+ESM_VESSELS = {"SMPS"}
+COMMITTED_REASON = "Committed Cost report (not invoice)"
+COMMITTED_REMARK = "Actual invoice to be submitted"
+_COMMITTED_RE = re.compile(r"Committed\s+Cost", re.I)
+
+def _is_committed_cost(path):
+    try:
+        b = SA.pdf_body(path)
+        if len(b.strip()) < 15:
+            b = SA.ocr_body(path)
+    except Exception:
+        return False
+    return bool(_COMMITTED_RE.search((b or "")[:4000]))
+
+def _split_committed(vsl, pdfs):
+    """ESM 선박이면 (실증빙 후보, committed 리포트) 로 나눔. 그 외 선박은 손대지 않음."""
+    if vsl not in ESM_VESSELS:
+        return pdfs, []
+    real, com = [], []
+    for p in pdfs:
+        (com if _is_committed_cost(p) else real).append(p)
+    return real, com
+
 def reject_remark(sx, seq, l, reason):
     """2026-11-09 형 지시: 리젝 건 리마크 = 인보이스 번호 + 금액 기본 문장틀(영문, 240자).
     접두 'Cost no match'는 _is_amount_reject 재상신 판정 호환용으로 유지. 숫자는 SVMS 값 또는 본문 실재값만 사용."""
+    if reason == COMMITTED_REASON:
+        return COMMITTED_REMARK
     d = LINE_DETAIL.get((sx, str(seq)), {})
     cur = l.get("SOA_CUR_CD") or "USD"
     amt = l.get("SOA_AMT")
@@ -290,6 +320,10 @@ def verify_opex(sx, seq, vsl, l, thorough):
     if not pdfs:
         LINE_DETAIL[(sx, str(seq))] = {"paths": [], "found_real": None}
         return "flag", "PDF 다운 실패"
+    pdfs, committed = _split_committed(vsl, pdfs)
+    if committed and not pdfs:
+        LINE_DETAIL[(sx, str(seq))] = {"paths": committed, "found_real": None}
+        return "flag", COMMITTED_REASON
     best = None; llm_fail = None
     for p in pdfs:
         r = SA.resolve(p, vsl, soa_amt, cur, usd_amt=usd(l), ident=VSL_IDENT.get(vsl))
@@ -325,11 +359,18 @@ def verify_aor(sx, seq, vsl, l):
         if v not in (None, ""):
             try: aor_cost = round(abs(float(str(v).replace(",", ""))), 2); break
             except: pass
+    pdfs = committed = None
+    if vsl in ESM_VESSELS:
+        pdfs, committed = _split_committed(vsl, dl(sx, seq, files))
+        if committed and not pdfs:
+            LINE_DETAIL[(sx, str(seq))] = {"paths": committed, "found_real": None}
+            return "flag", COMMITTED_REASON, subj
     if aor_cost is not None and any(abs(a - aor_cost) <= TOL for a in amts.values()):
         return "confirm", f"AOR 승인액 일치 {aor_cost}", subj
 
 
-    pdfs = dl(sx, seq, files)
+    if pdfs is None:
+        pdfs, committed = _split_committed(vsl, dl(sx, seq, files))
     llm_fail = False
     for p in pdfs:
         r = SA.resolve(p, vsl, l.get("SOA_AMT"), l.get("SOA_CUR_CD") or "USD", usd_amt=usd(l), ident=VSL_IDENT.get(vsl))
@@ -379,7 +420,12 @@ def _review_soa_row(r, group, owner, skrt_set, thorough_group):
         total_reject = sum(1 for l in all_lines if l.get("RJT_YN") == "Y")
         unresub_reject = total_reject - len(resub_lines)
 
-        lines = [l for l in all_lines if l.get("CFM_YN") != "Y" and l.get("RJT_YN") != "Y"] + resub_lines
+        hold_lines = [l for l in all_lines if l.get("RJT_YN") != "Y" and l.get("CFM_YN") != "Y"
+                      and str(l.get("RJT_RMK") or "").startswith(HOLD_MARK)]
+        unresub_reject += len(hold_lines)
+
+        lines = [l for l in all_lines if l.get("CFM_YN") != "Y" and l.get("RJT_YN") != "Y"
+                 and not str(l.get("RJT_RMK") or "").startswith(HOLD_MARK)] + resub_lines
         prefetch_line_pdfs(sx, lines)
 
 

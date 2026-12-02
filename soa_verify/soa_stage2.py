@@ -97,8 +97,11 @@ FX_OVER = 1.20
 FX_REMARK_PREFIX = "FX over-charged"
 AOROPEX_REMARK_PREFIX = "AOR filed as OPEX"
 AORINV_REMARK_PREFIX = "AOR invoice no"
+TKO_REMARK = 'Category is "Pre-delivery"'
+TKO_AOR_REMARK = 'Category is "AOR"'
+HOLD_MARK = "사람확인필요"
 OWN_PREFIXES = (OPR_REMARK_PREFIX, FX_REMARK_PREFIX, MF_REMARK_PREFIX, NRC_REMARK, "Duplicate invoice",
-                AOROPEX_REMARK_PREFIX, AORINV_REMARK_PREFIX, "Cat-II should be Pre-delivery", "AOR no mismatch", "Quotation attached", "Duplicate in same SOA")
+                AOROPEX_REMARK_PREFIX, AORINV_REMARK_PREFIX, "Cat-II should be Pre-delivery", "AOR no mismatch", "Quotation attached", "Duplicate in same SOA", TKO_REMARK, TKO_AOR_REMARK, HOLD_MARK)
 
 
 
@@ -251,10 +254,10 @@ def _num(v):
 
 
 REMARK_MAX = 200
-_ORDER = {"D": 0, "E": 1, "L": 1.5, "F": 2, "J": 2.3, "K": 2.6, "G": 3, "H": 4, "A": 5, "C": 6, "B": 7}
+_ORDER = {"D": 0, "E": 1, "L": 1.5, "F": 2, "J": 2.3, "K": 2.6, "G": 3, "H": 4, "M": 4.5, "N": 4.5, "Q": 4.6, "A": 5, "C": 6, "B": 7}
 _TAGNAME = {"D": "NRC invoice", "E": "Duplicate invoice", "A": "Operational AOR", "C": "Mgmt fee over SMA", "B": "FX over-charged",
             "F": AOROPEX_REMARK_PREFIX, "G": AORINV_REMARK_PREFIX, "H": "Cat-II should be Pre-delivery",
-            "J": "AOR no mismatch", "K": "Quotation attached", "L": "Duplicate in same SOA"}
+            "J": "AOR no mismatch", "K": "Quotation attached", "L": "Duplicate in same SOA", "M": TKO_REMARK, "N": TKO_AOR_REMARK, "Q": HOLD_MARK}
 
 
 def _short(tag, full):
@@ -277,7 +280,7 @@ def _short(tag, full):
 
 
 DUP_REMARK_PREFIX = "Duplicate invoice"
-ENGINE_PREFIXES = ("Cost no match",)
+ENGINE_PREFIXES = ("Cost no match", "Actual invoice to be submitted")
 
 
 def dup_remark(sx, seq, inv):
@@ -393,6 +396,7 @@ def judge_line(line, aor_lookup, sl_tp, fx_lookup=None, mf=None, nrc=None, dup=N
 
 
 SNAP_KEYS = ("CFM_YN", "RJT_YN", "RJT_RMK", "STATUS2", "STATUS_RMK2", "REF_NO", "SOA_AMT", "SOA_CUR_CD", "AMT_USD",
+             "SOA_TP", "SOA_OPEX_TP",
              "EXP_CD", "FILE_REF_NO", "FILE_NO", "SX_SEQ")
 
 
@@ -470,14 +474,33 @@ def svms_usd_rate(cur, dt):
     return ex / unit / usd
 
 
+HANA_LOOKBACK_DAYS = 7
+
+
 def parse_hana(html, expect_dt=None):
-    """하나은행 고시환율표 → {CUR: 미화환산율(1 cur = ? USD)}. 행: '국가명 CUR [(100)] … 매매기준율 환가료율 미화환산율'."""
-    import html as H
+    """하나은행 고시환율표 → {CUR: 미화환산율(1 cur = ? USD)}. 기준일이 요청일과 같을 때만(호환용)."""
+    rates, base = parse_hana_dated(html, expect_dt, 0)
+    return rates
+
+
+def parse_hana_dated(html, expect_dt=None, back=HANA_LOOKBACK_DAYS):
+    """→ (rates, 기준일 YYYYMMDD|None). 응답 '기준일 : YYYY년MM월DD일'이 요청일~요청일-back일 안이어야 함
+    (휴일 조회 시 은행이 직전 고시표를 기준일과 함께 돌려줌 — 11-29 일요일 실측: 기준일 11-27). 범위 밖·미래·기준일 없음=빈 결과."""
+    import html as H, datetime
     txt = H.unescape(re.sub(r"<[^>]+>", " ", html))
+    base_dt = None
     if expect_dt:
-        m = re.search(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일", txt)
-        if not m or f"{m.group(1)}{int(m.group(2)):02d}{int(m.group(3)):02d}" != expect_dt:
-            return {}
+        m = re.search(r"기준일\s*:\s*(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일", txt) \
+            or re.search(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일", txt)
+        if not m:
+            return {}, None
+        base_dt = f"{m.group(1)}{int(m.group(2)):02d}{int(m.group(3)):02d}"
+        try:
+            gap = (datetime.datetime.strptime(expect_dt, "%Y%m%d") - datetime.datetime.strptime(base_dt, "%Y%m%d")).days
+        except ValueError:
+            return {}, None
+        if not 0 <= gap <= back:
+            return {}, None
     base = {}
     for m in re.finditer(r"(?<![A-Za-z])([A-Z]{3})(?:\s*\((\d+)\))?((?:\s+[\d,]+\.\d+){6,12})", txt):
         nums = [float(x.replace(",", "")) for x in m.group(3).split()]
@@ -486,11 +509,12 @@ def parse_hana(html, expect_dt=None):
             base[m.group(1)] = nums[-3] / unit
     usd = base.get("USD")
     if not usd:
-        return {}
-    return {c: b / usd for c, b in base.items()}
+        return {}, None
+    return {c: b / usd for c, b in base.items()}, base_dt
 
 
 def hana_rates(dt):
+    """1회 조회 → (rates, 기준일). 통신 오류는 그대로 예외(호출자=조회실패, 다른 날로 재시도 안 함)."""
     import urllib.request, urllib.parse
     d = f"{dt[:4]}-{dt[4:6]}-{dt[6:]}"
     body = urllib.parse.urlencode({"ajax": "true", "curCd": "", "tmpInqStrDt": d, "pbldDvCd": "3", "pbldSqn": "",
@@ -500,14 +524,14 @@ def hana_rates(dt):
     raw = urllib.request.urlopen(req, timeout=20).read()
     for enc in ("utf-8", "euc-kr", "cp949"):
         try:
-            return parse_hana(raw.decode(enc), dt)
+            return parse_hana_dated(raw.decode(enc), dt)
         except UnicodeDecodeError:
             continue
-    return parse_hana(raw.decode("utf-8", "replace"), dt)
+    return parse_hana_dated(raw.decode("utf-8", "replace"), dt)
 
 
 def make_fx_lookup(dt=None):
-    """cur -> (usd_per_unit, src) | None. SVMS 우선, 없으면 하나은행 당일 미화환산율(1회만 조회)."""
+    """cur -> (usd_per_unit, src) | None. SVMS 우선, 없으면 하나은행 미화환산율(당일, 휴일이면 직전 고시일; 1회만 조회)."""
     dt = dt or _today(); cache = {}; hana = {}
 
     def lookup(cur):
@@ -516,11 +540,14 @@ def make_fx_lookup(dt=None):
             if rate is None:
                 if "_loaded" not in hana:
                     try:
-                        hana.update(hana_rates(dt))
+                        rates, used = hana_rates(dt)
+                        hana.update(rates)
+                        if used and used != dt:
+                            hana["_src"] = f"Hana {used[4:6]}/{used[6:]}"
                     except Exception as e:
                         print(f"    ⚠️ 하나은행 환율 조회 실패: {str(e)[:60]}")
                     hana["_loaded"] = 1
-                rate = hana.get(cur); src = "Hana"
+                rate = hana.get(cur); src = hana.get("_src", "Hana")
             cache[cur] = (rate, src) if rate else None
         return cache[cur]
     return lookup
@@ -722,6 +749,144 @@ def needs_predel(line):
 
 
 PREDEL_REMARK_PREFIX = "Cat-II should be Pre-delivery"
+
+
+
+
+
+
+
+
+
+
+
+TKO_MODE = os.environ.get("SOA_STAGE2_TKO", "1")
+TKO_EXP = "070310"
+
+
+def is_tko(line):
+    return line.get("SOA_TP") == "D" and str(line.get("EXP_CD") or "").strip() == TKO_EXP
+
+
+def needs_tko_predel(line):
+    """(v1 호환) 070310 Debit 인데 Cat-II 가 P 가 아니면 True."""
+    return is_tko(line) and str(line.get("SOA_OPEX_TP") or "").strip().upper() != PREDEL_TP
+
+
+def fr_cat(r):
+    d, t, td = (str(r.get(k) or "").strip().upper() for k in ("DEPT_CD", "OPEX_TP", "OPEX_TP_D"))
+    if d == "T" and t == "A" and td == "A":
+        return "AOR"
+    if d == "T" and t == "P":
+        return "PRE"
+    return "OTHER"
+
+
+def _pos_usd(line):
+    """금액 매칭 후보(USD, 양수만 — 크레딧은 비용청구와 금액 매칭 안 함, 올마이트 12-02)."""
+    out = set()
+    for k in ("AMT_USD",) + (("SOA_AMT",) if str(line.get("SOA_CUR_CD") or "USD").upper() == "USD" else ()):
+        v = _num(line.get(k))
+        if v and v > 0:
+            out.add(round(v, 2))
+    return out
+
+
+def fr_matches(line, frs):
+    """(방식, 비용청구 목록). 방식: "ref"(AOR 번호·금액 일치) | "ref-amt-diff"(번호 일치·금액 불일치) | "ref-missing"(번호 있는데 비용청구 없음)
+    | "amt"(번호 없음·금액 일치) | "none". 번호가 있으면 금액으로 덮지 않음(올마이트 12-02)."""
+    ref = str(line.get("REF_NO") or "").strip().upper()
+    amts = _pos_usd(line)
+    def same_amt(r):
+        v = _num(r.get("AMT"))
+        return v is not None and round(v, 2) in amts
+    if is_aor_ref(ref):
+        hit = [r for r in frs if str(r.get("REF_NO") or "").strip().upper() == ref]
+        if not hit:
+            return "ref-missing", []
+        ok = [r for r in hit if same_amt(r)]
+        return ("ref", ok) if ok else ("ref-amt-diff", hit)
+    if not amts:
+        return "none", []
+    hit = [r for r in frs if same_amt(r)]
+    return ("amt", hit) if hit else ("none", [])
+
+
+def tko_judge(line, frs):
+    """070310 라인 판정(순수). returns None(통과·대상 아님) | ("M"|"N", 리젝 리마크) | ("Q", 사람확인 리마크)."""
+    if not is_tko(line):
+        return None
+    cat2 = str(line.get("SOA_OPEX_TP") or "").strip().upper()
+    how, hit = fr_matches(line, frs)
+    q = lambda why: ("Q", f"{HOLD_MARK}: 070310 {why}")
+    if how in ("ref-missing", "ref-amt-diff"):
+        return q("AOR no on line but Fund Request " + ("not found" if how == "ref-missing" else "amount differs"))
+    if how == "none":
+        if cat2 == PREDEL_TP:
+            return None
+        if cat2 == "A":
+            return q("Cat-II AOR but no matching Fund Request")
+        return ("M", TKO_REMARK)
+    cats = {fr_cat(r) for r in hit}
+    if len(cats) > 1 or cats == {"OTHER"}:
+        return q(f"Fund Request category unclear ({'/'.join(sorted(cats))})")
+    want = "A" if cats == {"AOR"} else PREDEL_TP
+    if cat2 == want:
+        if want == "A" and how == "amt" and len(hit) > 1:
+            return q("Cat-II AOR, several same-amount AOR Fund Requests")
+        return None
+    return ("N", TKO_AOR_REMARK) if want == "A" else ("M", TKO_REMARK)
+
+
+TKO_OPPOSITE = {"M": TKO_AOR_REMARK, "N": TKO_REMARK}
+
+
+def tko_clean_prev(line, tko):
+    """기존 엔진 리마크에 반대 070310 문구가 있으면 그 조각을 빼고 판정(교체, 올마이트 12-02). 사람 리마크는 그대로."""
+    if not tko or tko[0] not in TKO_OPPOSITE:
+        return line
+    prev = str(line.get("RJT_RMK") or "").strip()
+    opp = TKO_OPPOSITE[tko[0]]
+    segs = [x.strip() for x in prev.split(" | ")]
+    if opp not in segs or not _engine_remark(prev):
+        return line
+    rest = " | ".join(x for x in segs if x != opp)
+    return dict(line, RJT_RMK=rest or None, RJT_YN=line.get("RJT_YN") if rest else "N")
+
+
+def tko_merge(findings, tko):
+    """M/N/Q 추가. 070310 은 Cat-II 정답을 비용청구로 정하므로 F('Cat-II 를 AOR 로')는 빼고 다른 사유는 유지(올마이트 12-02)."""
+    return [(t, r) for t, r in (findings or []) if t != "F"] + [tko]
+
+
+def build_fr_rows(vsl, min_dm, max_dm):
+    """선박 비용청구 전체(STATUS 무관, 형 12-02) — 대상 기간 ±LOOKBACK개월."""
+    fm, to = _ym_shift(min_dm, -DUP_LOOKBACK_M), _ym_shift(max_dm, DUP_LOOKBACK_M)
+    r = select("PKG_CO_OPEX", "SP_GET_OPEX", {"FM_DT": fm + "01", "TO_DT": to + "31", "VSL_CD": vsl})
+    if not isinstance(r, dict) or not isinstance(r.get("P_RS"), list):
+        raise RuntimeError("SP_GET_OPEX 응답에 P_RS 없음")
+    return r["P_RS"]
+
+
+def hold_verdict(line, hold_rmk):
+    """사람확인필요(Q) 단독 판정(순수). returns (verdict, key, note, 기입할 리마크|None). verdict=hold(게이트 '지적' 반영)."""
+    prev = str(line.get("RJT_RMK") or "").strip()
+    if line.get("RJT_YN") == "Y":
+        return "hold", None, "이미 리젝 체크됨(사람확인필요 기입 생략)", None
+    if line.get("STATUS2") == "Y" or (line.get("STATUS_RMK2") or "").strip():
+        return "hold", None, "관리사 재상신/S·M 리마크 있음(보존) — 사람확인필요", None
+    if prev.startswith(HOLD_MARK) and line.get("CFM_YN") != "Y":
+        return "hold", None, "이미 사람확인필요 기입됨", None
+    if prev and not prev.startswith(HOLD_MARK) and not _engine_remark(prev):
+        return "hold", None, "사람/기타 리마크 있음(보존) — 사람확인필요", None
+    return "hold", None, hold_rmk, hold_rmk[:REMARK_MAX]
+
+
+def is_hold_line(line):
+    """'사람확인필요' 리마크만 달린(리젝 체크 없음) 라인 — 1차가 다시 컨펌하지 않게 하는 표식."""
+    return line.get("RJT_YN") != "Y" and str(line.get("RJT_RMK") or "").startswith(HOLD_MARK)
+
+
 try:
     from soa_predel_write import predel_line
 except ImportError:
@@ -964,9 +1129,10 @@ def hdr_same(a, b):
     return all(a.get(k) == b.get(k) for k in keys)
 
 
-def reject_line(sx, seq, rmk):
+def reject_line(sx, seq, rmk, rjt="Y"):
+    """rjt="Y"=리젝 체크+리마크, rjt="N"=리마크만(사람확인필요 — 컨펌도 해제, 12-02 형)."""
     return save("PKG_CO_SLIP_EX", "SP_SET_SOA_D_STATUS",
-                {"SX_CD": sx, "SX_SEQ": seq, "CFM_YN": "N", "RJT_YN": "Y",
+                {"SX_CD": sx, "SX_SEQ": seq, "CFM_YN": "N", "RJT_YN": rjt,
                  "RJT_RMK": rmk[:REMARK_MAX], "STATUS2": "N", "STATUS_RMK2": None})
 
 
@@ -1114,7 +1280,7 @@ def run(vsl):
         warns.append(f"관리비 계약표에 '{vname or vsl}' 없음 → C 미검사")
 
     print(f"=== SOA 2차 검증 [{vsl}] {'VERIFY(리젝체크+리마크 실기입)' if VERIFY else 'DRY(0 write)'} ===")
-    print(f"   SL_TP={SL_TP}({DEPT_LABEL[SL_TP]}) · SL_DM {FM_DM}~{TO_DM} · STATUS=S · 항목: A.Operational AOR · B.외화 환율(≥120%) · C.관리비 SMA · D.NRC · E.중복 인보이스 · L.같은 SOA 중복 · J.첨부 AOR 번호 · K.견적서 · H.12xxxx→Pre-delivery · I.적요요약\n")
+    print(f"   SL_TP={SL_TP}({DEPT_LABEL[SL_TP]}) · SL_DM {FM_DM}~{TO_DM} · STATUS=S · 항목: A.Operational AOR · B.외화 환율(≥120%) · C.관리비 SMA · D.NRC · E.중복 인보이스 · L.같은 SOA 중복 · J.첨부 AOR 번호 · K.견적서 · H.12xxxx→Pre-delivery · M.070310→Pre-delivery 리젝 · I.적요요약\n")
     hdr = select("PKG_CO_SLIP_EX", "SP_GET_SOA",
                  {"VSL_CD": vsl, "FM_DM": FM_DM, "TO_DM": TO_DM, "SOA_OW_COMP_ID": "", "VSL_STATUS": "1"})
     rows = [r for r in (hdr.get("P_RS", []) or [])
@@ -1126,10 +1292,11 @@ def run(vsl):
         print(f"검토대상 없음 (SL_TP={SL_TP} Submitted {FM_DM}~{TO_DM}).")
         res["complete"] = True; _write_result(res); return 0
 
-    n = {"aor": 0, "pass": 0, "reject": 0, "already": 0, "resub": 0, "error": 0, "written": 0, "wfail": 0}
+    n = {"aor": 0, "pass": 0, "reject": 0, "already": 0, "resub": 0, "error": 0, "written": 0, "wfail": 0, "hold": 0}
     todo = []
     predel = []
     dup_idx = None
+    fr_rows = None
 
     for r in sorted(rows, key=lambda x: x.get("SL_DM") or ""):
         sx = r.get("SX_CD")
@@ -1191,18 +1358,42 @@ def run(vsl):
                         aordoc = fg
             if aordoc_pre:
                 aordoc = (aordoc or []) + aordoc_pre
+            tko = None
+            if TKO_MODE == "1" and is_tko(l):
+                if fr_rows is None:
+                    dms = sorted(str(x.get("SL_DM") or FM_DM) for x in rows)
+                    try:
+                        fr_rows = build_fr_rows(vsl, dms[0], dms[-1])
+                    except BaseException as e:
+                        fr_rows = False; warns.append(f"비용청구 조회 실패 → 070310 미검사: {str(e)[:40]}")
+                if fr_rows is not False:
+                    tko = tko_judge(l, fr_rows)
+            if tko and tko[0] in ("M", "N"):
+                aordoc = tko_merge(aordoc, tko)
             if str(l.get("SX_SEQ")) in ssd:
                 _a, _inv = ssd[str(l.get("SX_SEQ"))]
                 aordoc = (aordoc or []) + [("L", f"{SAMESOA_REMARK_PREFIX}: {_inv} = s{_a}")]
-            verdict, aor, note, rmk = judge_line(l, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, aordoc)
+            lj = tko_clean_prev(l, tko)
+            verdict, aor, note, rmk = judge_line(lj, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, aordoc)
+            hold_rmk = None
+            if tko and tko[0] == "Q":
+                if verdict in ("pass", "skip"):
+                    verdict, aor, note, hold_rmk = hold_verdict(l, tko[1])
+                    aor = aor or "070310"
+                else:
+                    verdict, aor, note, rmk = judge_line(l, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, (aordoc or []) + [tko])
             if verdict == "skip":
                 continue
             n["aor"] += 1; n[verdict] += 1
             if verdict == "pass":
                 continue
             res["findings"].setdefault(sx, []).append(str(l.get("SX_SEQ")))
-            tag = {"reject": "🟥리젝대상", "already": "↩기리젝", "resub": "↩재상신", "error": "🚨확인필요"}[verdict]
+            tag = {"reject": "🟥리젝대상", "already": "↩기리젝", "resub": "↩재상신", "error": "🚨확인필요", "hold": "🙋사람확인필요"}[verdict]
             print(f"    s{l.get('SX_SEQ'):<4} [{l.get('SOA_CUR_CD')}{l.get('SOA_AMT')}] {aor} → {tag} ({note})")
+            if verdict == "hold":
+                if hold_rmk:
+                    todo.append((sx, l.get("SX_SEQ"), hold_rmk, soa_fp, None, l, "N"))
+                continue
             if verdict == "reject":
                 ffp = None
                 if rmk == NRC_REMARK:
@@ -1210,7 +1401,7 @@ def run(vsl):
                         ffp = _files_fp(sx, l)
                     except BaseException:
                         ffp = "ERR"
-                todo.append((sx, l.get("SX_SEQ"), rmk, soa_fp, ffp, l))
+                todo.append((sx, l.get("SX_SEQ"), rmk, soa_fp, ffp, l, "Y"))
         res["checked"].append(sx)
 
 
@@ -1223,7 +1414,7 @@ def run(vsl):
         print(f"🚨 확인필요 {n['error']}건 — 전체 기입 중단(0 write). 원인 해소 후 재실행.")
     elif VERIFY and todo:
         expect = {}
-        for sx, seq, rmk, soa_fp, ffp, l0 in todo:
+        for sx, seq, rmk, soa_fp, ffp, l0, rjt in todo:
             if n["written"] + n["wfail"] >= CAP:
                 print(f"    ⏸ CAP({CAP}) 도달 — 기입 중단"); break
 
@@ -1237,20 +1428,20 @@ def run(vsl):
             if stale:
                 print(f"    ↩ {sx} s{seq} 상태 변경됨(헤더≠S·라인/첨부 수정) — 스킵"); continue
             try:
-                reject_line(sx, seq, rmk)
+                reject_line(sx, seq, rmk, rjt)
             except BaseException as e:
                 print(f"    🚨 {sx} s{seq} 기입 예외: {str(e)[:80]} — 이후 기입 중단"); n["wfail"] += 1; break
             post = _soa_now(vsl, sx)
             after = next((x for x in (post[1] if post else []) if str(x.get("SX_SEQ")) == str(seq)), None)
             pre = next((x for x in now[1] if str(x.get("SX_SEQ")) == str(seq)), None)
-            want = dict(pre or {}, CFM_YN="N", RJT_YN="Y", RJT_RMK=rmk, STATUS2="N", STATUS_RMK2=None)
+            want = dict(pre or {}, CFM_YN="N", RJT_YN=rjt, RJT_RMK=rmk, STATUS2="N", STATUS_RMK2=None)
             others_same = bool(post) and after is not None and _snap(after) == _snap(want) and \
                 _fp_excl(post[1], seq) == _fp_excl(now[1], seq) and \
                 _soa_fp(post[0], [])[:2] == _soa_fp(now[0], [])[:2]
-            if after and after.get("RJT_YN") == "Y" and (after.get("RJT_RMK") or "") == rmk and others_same:
+            if after and after.get("RJT_YN") == rjt and after.get("CFM_YN") != "Y" and (after.get("RJT_RMK") or "") == rmk and others_same:
                 expect[sx] = _soa_fp(post[0], post[1])
-                n["written"] += 1; print(f"    ✍ {sx} s{seq} 리젝체크+리마크 기입 확인")
-            elif after and after.get("RJT_YN") == "Y" and (after.get("RJT_RMK") or "") == rmk:
+                n["written"] += 1; print(f"    ✍ {sx} s{seq} {'리젝체크+리마크' if rjt == 'Y' else '사람확인필요 리마크(체크 없음)'} 기입 확인")
+            elif after and after.get("RJT_YN") == rjt and after.get("CFM_YN") != "Y" and (after.get("RJT_RMK") or "") == rmk:
                 n["written"] += 1; expect[sx] = ("CHANGED",)
                 print(f"    ✍ {sx} s{seq} 기입 확인 · ⚠️ 동시 변경 감지 — 이 SOA 나머지 기입 스킵")
             else:
@@ -1273,6 +1464,7 @@ def run(vsl):
             if post and post[0].get("STATUS") == "S" and hdr_same(now[0], post[0]) and predel_ok(cur, after) \
                     and _fp_excl(post[1], seq) == _fp_excl(now[1], seq):
                 n["predel"] += 1; print(f"    ✍ {sx} s{seq} Cat-II → Pre-delivery 변경 확인")
+                res["fp"][sx] = lines_fp(post[1])
             else:
                 n["pdfail"] += 1; print(f"    🚨 {sx} s{seq} Cat-II 변경 미확인(재조회 불일치) — 이후 중단"); break
     elif VERIFY and predel and PREDEL_MODE == "1":
@@ -1386,7 +1578,7 @@ def run(vsl):
     if note_newvendor:
         print(f"    🏷 신규 거래처(02~05) {len(note_newvendor)}건 표시")
     print(f"=== 합계: 검사 라인 {n['aor']} | 정상 {n['pass']} | 리젝대상 {n['reject']} "
-          f"| 기리젝 {n['already']} | 재상신 {n['resub']} | 확인필요 {n['error']} ===")
+          f"| 기리젝 {n['already']} | 재상신 {n['resub']} | 확인필요 {n['error']} | 사람확인필요 {n['hold']} ===")
     if VERIFY:
         print(f"    실기입: 리젝체크 {n['written']} · 실패 {n['wfail']} · Cat-II→Pre-delivery {n['predel']} · 실패 {n['pdfail']} · 적요요약 {n['sum']} · 실패 {n['sumfail']}")
     else:

@@ -48,6 +48,7 @@ Claude Code에서는 저장소를 연 뒤 "SOA 1단계 검증 돌려줘"라고 �
 - **첨부 AOR 번호 불일치**: AOR 건인데 첨부에 같은 선박의 AOR 번호가 있고, 그중에 라인의 AOR Req No가 없으면 리젝 + `AOR no mismatch: SOA <라인 AOR> / attached <첨부 AOR>` (첨부에 AOR 번호가 없으면 판정 안 함)
 - **견적서 첨부**: 첨부 문서 제목이 Quotation/Quote #/Proforma이고 어느 쪽에도 Invoice·Debit note 제목이 없으면 리젝 + `Quotation attached: no invoice - pls attach invoice`
 - **Pre-delivery 계정**: 비용코드 12xxxx(초도 계정)인데 CAT-II가 OPEX/AOR이면 리젝 + `Cat-II should be Pre-delivery: EXP <코드> is pre-delivery account - pls change Cat-II to Pre-delivery` (Cat-II를 직접 바꾸지는 않음)
+- **선박인수비용(070310)**: CAT-II를 비용청구(Fund Request)의 카테고리와 대조. OPEX는 항상 불가. 비용청구가 TECH-AOR-AOR면 CAT-II는 AOR, TECH-PRE DELIVERY이거나 비용청구가 없으면 Pre-delivery여야 하고, 다르면 리젝 + `Category is "AOR"` 또는 `Category is "Pre-delivery"`. 매칭이 애매하면(AOR 번호는 있는데 금액이 다름, 같은 금액 AOR 여러 건 등) 리젝 체크 없이 리마크에 `사람확인필요: …`만 남기고 컨펌을 풀어 승인을 막음 (끄기: `SOA_STAGE2_TKO=0`)
 - **인보이스 적요 요약**: Debit 라인 첨부를 읽어 무엇에 대한 청구인지 한 줄로 요약해, 관리사가 쓴 Remark는 그대로 두고 뒤에 ` | 적요: …`를 덧붙입니다. 기술명칭·장비/모델명은 영어, 연결부만 한글(예: `FORWARDING COST | 적요: Local control valve 등 선용품 Air freight (Incheon→Dubai), customs clearance 포함`)
   - 텍스트로 품목을 못 찾은 라인(스캔본 등)만 첨부 앞 2페이지를 이미지로 다시 읽음
   - 첨부에 품목 설명이 아예 없으면 비워둠 → 직접 열어서 확인

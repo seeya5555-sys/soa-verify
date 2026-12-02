@@ -15,6 +15,82 @@ def boom(a):
 
 
 class T(unittest.TestCase):
+    def test_tko_070310_opex_rejected_inps_s0069(self):
+        # 재현: 선박인수비용(070310) U.W.I 7,600 USD — 070310·Cat-II OPEX, 비용청구 없음
+        l = {"SX_SEQ": "0069", "SOA_TP": "D", "EXP_CD": "070310", "SOA_OPEX_TP": "O", "CFM_YN": "Y", "RJT_YN": "N",
+             "SOA_AMT": 7600, "AMT_USD": 7600, "SOA_CUR_CD": "USD", "REF_NO": None}
+        tko = S2.tko_judge(l, [])
+        self.assertEqual(tko, ("M", 'Category is "Pre-delivery"'))
+        v, key, note, rmk = S2.judge_line(l, lk, "05", aordoc=S2.tko_merge(None, tko))
+        self.assertEqual((v, rmk), ("reject", 'Category is "Pre-delivery"'))
+
+    def test_tko_rules_v2(self):
+        AORFR = {"DEPT_CD": "T", "OPEX_TP": "A", "OPEX_TP_D": "A", "REF_NO": "ABCDCA2605120001", "AMT": 19949, "STATUS": "D"}
+        PREFR = {"DEPT_CD": "T", "OPEX_TP": "P", "OPEX_TP_D": "R", "REF_NO": "ABCDCA2603310001", "AMT": 42156, "STATUS": "C"}
+        CREW = {"DEPT_CD": "C", "OPEX_TP": "A", "OPEX_TP_D": "A", "REF_NO": "X", "AMT": 500}
+        base = {"SOA_TP": "D", "EXP_CD": "070310", "SOA_CUR_CD": "USD"}
+        j = S2.tko_judge
+        # ① OPEX 는 절대 불가 — 정답은 비용청구 카테고리로
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=42156), [PREFR])[0], "M")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=19949), [AORFR]), ("N", 'Category is "AOR"'))
+        # ② AOR: T-A-A 비용청구(AOR 번호 우선, STATUS 무관) 있으면 통과
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=19949), [AORFR]))
+        # 올마이트 12-02: 번호 일치·금액 다름 / 번호 있는데 비용청구 없음 → 사람확인(금액으로 덮지 않음)
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2605120001", AMT_USD=7345), [AORFR])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", REF_NO="ABCDCA2699990001", AMT_USD=19949), [AORFR])[0], "Q")
+        # 번호 없이 동액 AOR 비용청구 여러 건 → 사람확인
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=19949), [AORFR, dict(AORFR, REF_NO="ABCDCA2601010001")])[0], "Q")
+        # 크레딧은 금액 매칭 안 함(비용청구 없음 취급)
+        self.assertEqual(S2.fr_matches(dict(base, AMT_USD=-19949, SOA_AMT=-19949), [AORFR]), ("none", []))
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="A", AMT_USD=19949), [AORFR]))
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="A", AMT_USD=42156), [PREFR])[0], "M")
+        q = j(dict(base, SOA_OPEX_TP="A", AMT_USD=123), [AORFR])            # 매칭 없음(묶음 비용청구 가능) → 사람확인
+        self.assertEqual(q[0], "Q"); self.assertTrue(q[1].startswith("사람확인필요"))
+        # ③ Pre-delivery: T-P 비용청구 또는 비용청구 없음이면 통과, T-A-A 면 Category is "AOR"
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="P", AMT_USD=42156), [PREFR]))
+        self.assertIsNone(j(dict(base, SOA_OPEX_TP="P", AMT_USD=1), [AORFR]))
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="P", AMT_USD=19949), [AORFR]), ("N", 'Category is "AOR"'))
+        # 크레딧·빈 Cat-II·Asset/다른 코드
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", SOA_AMT=-5422.28, SOA_CUR_CD="SGD", AMT_USD=-4247.32), [])[0], "M")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP=None, AMT_USD=5), [])[0], "M")
+        self.assertIsNone(j(dict(base, SOA_TP="A", SOA_OPEX_TP="O"), []))
+        self.assertIsNone(j({"SOA_TP": "D", "EXP_CD": "070309", "SOA_OPEX_TP": "O"}, []))
+        # 카테고리 불명확(Crew AOR·섞임) → 사람확인
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=500), [CREW])[0], "Q")
+        self.assertEqual(j(dict(base, SOA_OPEX_TP="O", AMT_USD=19949), [AORFR, dict(PREFR, AMT=19949)])[0], "Q")
+        # 비USD 라인은 SOA_AMT 로 금액 매칭 안 함(환산액만)
+        self.assertEqual(S2.fr_matches(dict(base, SOA_CUR_CD="SGD", SOA_AMT=19949, AMT_USD=15000), [AORFR]), ("none", []))
+
+    def test_tko_fr_response_guard_and_replace(self):
+        orig = S2.select
+        try:
+            S2.select = lambda *a, **k: {}
+            with self.assertRaises(RuntimeError):
+                S2.build_fr_rows("ABCD", "202609", "202609")
+            S2.select = lambda *a, **k: {"P_RS": []}
+            self.assertEqual(S2.build_fr_rows("ABCD", "202609", "202609"), [])
+        finally:
+            S2.select = orig
+        # 반대 문구 교체: 예전 'Pre-delivery' 엔진 리젝 줄이 AOR 로 판정되면 덧붙이지 않고 교체
+        l = {"SOA_TP": "D", "EXP_CD": "070310", "SOA_OPEX_TP": "O", "RJT_YN": "Y", "RJT_RMK": 'Category is "Pre-delivery"'}
+        tko = ("N", S2.TKO_AOR_REMARK)
+        v, _k, _n, rmk = S2.judge_line(S2.tko_clean_prev(l, tko), lk, "05", aordoc=S2.tko_merge(None, tko))
+        self.assertEqual((v, rmk), ("reject", 'Category is "AOR"'))
+        l2 = dict(l, RJT_RMK='Cost no match: 1 | Category is "Pre-delivery"')
+        v, _k, _n, rmk = S2.judge_line(S2.tko_clean_prev(l2, tko), lk, "05", aordoc=S2.tko_merge(None, tko))
+        self.assertEqual(rmk, 'Cost no match: 1 | Category is "AOR"')
+        human = dict(l, RJT_RMK='pls fix | Category is "Pre-delivery"')
+        self.assertIs(S2.tko_clean_prev(human, tko), human)   # 사람 리마크는 손대지 않음
+
+    def test_tko_hold_verdict(self):
+        r = "사람확인필요: Cat-II AOR but no matching Fund Request (070310)"
+        self.assertEqual(S2.hold_verdict({"CFM_YN": "Y", "RJT_YN": "N"}, r)[3], r)              # 컨펌 줄 → 리마크만+컨펌 해제
+        self.assertIsNone(S2.hold_verdict({"CFM_YN": "N", "RJT_YN": "N", "RJT_RMK": r}, r)[3])   # 멱등
+        self.assertIsNone(S2.hold_verdict({"RJT_YN": "N", "RJT_RMK": "pls check DN"}, r)[3])     # 사람 리마크 보존
+        self.assertIsNone(S2.hold_verdict({"RJT_YN": "Y", "RJT_RMK": "x"}, r)[3])
+        self.assertIsNone(S2.hold_verdict({"RJT_YN": "N", "STATUS2": "Y", "STATUS_RMK2": "owner replied"}, r)[3])   # 재상신 답변 보존
+        self.assertTrue(S2.is_hold_line({"RJT_YN": "N", "RJT_RMK": r}))
+
     def test_non_aor_skipped(self):
         self.assertEqual(S2.judge_line({"REF_NO": "ATMTCO2601210002"}, lk, "05")[0], "skip")
         self.assertEqual(S2.judge_line({"REF_NO": None}, lk, "05")[0], "skip")
@@ -163,7 +239,7 @@ class T(unittest.TestCase):
         S2_select, S2_hana = S2.select, S2.hana_rates
         try:
             S2.select = lambda pkg, sp, prm: {"P_RS": [{"CUR_CD": prm["CUR_CD"], "EX_RATE": 0, "EX_UNIT": 1, "EX_RATE_USD": 1355.7}]}
-            S2.hana_rates = lambda dt: {"TRY": 0.0199}
+            S2.hana_rates = lambda dt: ({"TRY": 0.0199}, dt)   # 11-29 엔진: (환율표, 기준일)
             f = S2.make_fx_lookup("20261110")
             self.assertEqual(f("TRY"), (0.0199, "Hana")); self.assertIsNone(f("BRL"))
         finally:
