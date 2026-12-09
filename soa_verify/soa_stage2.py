@@ -18,6 +18,8 @@
 
 
 
+
+
 import os, re, sys
 from svms import login, select, save
 
@@ -254,9 +256,9 @@ def _num(v):
 
 
 REMARK_MAX = 200
-_ORDER = {"D": 0, "E": 1, "L": 1.5, "F": 2, "J": 2.3, "K": 2.6, "G": 3, "H": 4, "M": 4.5, "N": 4.5, "Q": 4.6, "A": 5, "C": 6, "B": 7}
+_ORDER = {"D": 0, "E": 1, "L": 1.5, "F": 2, "P": 2.1, "J": 2.3, "K": 2.6, "G": 3, "H": 4, "M": 4.5, "N": 4.5, "Q": 4.6, "A": 5, "C": 6, "B": 7}
 _TAGNAME = {"D": "NRC invoice", "E": "Duplicate invoice", "A": "Operational AOR", "C": "Mgmt fee over SMA", "B": "FX over-charged",
-            "F": AOROPEX_REMARK_PREFIX, "G": AORINV_REMARK_PREFIX, "H": "Cat-II should be Pre-delivery",
+            "F": AOROPEX_REMARK_PREFIX, "P": AOROPEX_REMARK_PREFIX, "G": AORINV_REMARK_PREFIX, "H": "Cat-II should be Pre-delivery",
             "J": "AOR no mismatch", "K": "Quotation attached", "L": "Duplicate in same SOA", "M": TKO_REMARK, "N": TKO_AOR_REMARK, "Q": HOLD_MARK}
 
 
@@ -271,6 +273,8 @@ def _short(tag, full):
         return full.replace("Duplicate invoice: ", "Duplicate invoice ")
     if tag == "F":
         m = re.search(r"[A-Z]{4}CA\d{10}", full); return f"AOR filed as OPEX {m.group(0) if m else ''}".strip()
+    if tag == "P":
+        m = re.search(r"Req No (\S+)", full); return f"AOR filed as OPEX {m.group(1) if m else ''}".strip()
     if tag == "G":
         return full.replace("AOR cover page Ref", "cover Ref").replace("vendor invoice no. required", "vendor inv no req")
     if tag == "C":
@@ -868,6 +872,104 @@ def build_fr_rows(vsl, min_dm, max_dm):
     return r["P_RS"]
 
 
+
+
+
+
+
+
+
+
+AORTAB_MODE = os.environ.get("SOA_STAGE2_AORTAB", "1")
+AOR_FR_NO = re.compile(r"^[A-Z]{4}CO\d{10}$")
+AORTAB_BACK, AORTAB_FWD = 6, 1
+AORTAB_EXCL_EXP = (MF_EXP_CD,)
+
+
+def _is_opex_debit(line):
+    return line.get("SOA_TP") == "D" and str(line.get("SOA_OPEX_TP") or "").strip().upper() == "O"
+
+
+def aor_ref_judge(line, vsl, fr_rows, aor_lookup):
+    """규칙①(순수, aor_lookup 예외는 호출자 처리). returns None | ("P", 리젝 리마크).
+    fr_rows=None 이면 CO 경로 미검사(호출자가 경고)."""
+    if not _is_opex_debit(line):
+        return None
+    ref = str(line.get("REF_NO") or "").strip().upper()
+    if ref[:4] != vsl:
+        return None
+    if is_aor_ref(ref):
+        if aor_lookup(ref):
+            return ("P", f"{AOROPEX_REMARK_PREFIX}: Req No {ref} is AOR - pls change Cat-II to AOR")
+        return None
+    if AOR_FR_NO.match(ref) and fr_rows:
+        for r in fr_rows:
+            if str(r.get("OPEX_CD") or "").strip().upper() == ref \
+                    and str(r.get("OPEX_TP") or "").strip().upper() == "A":
+                aor = str(r.get("REF_NO") or r.get("AOR_CD") or "").strip().upper()
+                tail = f" ({aor})" if aor else ""
+                return ("P", f"{AOROPEX_REMARK_PREFIX}: Req No {ref} is AOR{tail} - pls change Cat-II to AOR")
+    return None
+
+
+def _fr_state(r):
+    if str(r.get("STATUS") or "").upper() == "D":
+        return "Draft"
+    if str(r.get("RMT_YN") or "").upper() == "Y":
+        return "Paid"
+    return "Approved"
+
+
+def aor_tab_judge(line, vsl, sl_dm, aor_rows, fr_rows):
+    """규칙②(순수). returns None | ("Q", 사람확인필요 리마크). 금액 허용오차 0(센트 반올림만)."""
+    if not _is_opex_debit(line) or str(line.get("EXP_CD") or "").strip() in AORTAB_EXCL_EXP:
+        return None
+    if not re.fullmatch(r"\d{6}", str(sl_dm or "")):
+        return None
+    cur = str(line.get("SOA_CUR_CD") or "USD").strip().upper()
+    usd, amt = _num(line.get("AMT_USD")), _num(line.get("SOA_AMT"))
+    lo, hi = _ym_shift(sl_dm, -AORTAB_BACK), _ym_shift(sl_dm, AORTAB_FWD)
+    hits = []
+    for a in aor_rows or []:
+        code = str(a.get("AOR_CD") or "").strip().upper()
+        if code[:4] != vsl or str(a.get("STATUS") or "").upper() != "C":
+            continue
+        adm = str(a.get("AOR_DT") or "")[:6]
+        if not (len(adm) == 6 and lo <= adm <= hi):
+            continue
+        av, acur = _num(a.get("AMT")), str(a.get("CUR_CD") or "USD").strip().upper()
+        if av is None or av <= 0:
+            continue
+        if acur == "USD":
+            ok = usd is not None and usd > 0 and round(usd, 2) == round(av, 2)
+        else:
+            ok = cur == acur and amt is not None and amt > 0 and round(amt, 2) == round(av, 2)
+        if not ok:
+            continue
+        ono = str(a.get("OPEX_NO") or "").strip().upper()
+        frs = [r for r in fr_rows or [] if str(r.get("STATUS") or "").upper() != "R"
+               and (str(r.get("REF_NO") or "").strip().upper() == code
+                    or (ono and str(r.get("OPEX_CD") or "").strip().upper() == ono))]
+        if any(str(r.get("SX_CD") or "").strip() for r in frs):
+            continue
+        hits.append((code, acur, av, frs))
+    if not hits:
+        return None
+    code, acur, av, frs = min(hits, key=lambda h: h[0])
+    more = f" +{len(hits) - 1}" if len(hits) > 1 else ""
+    fr = f"FR {frs[0].get('OPEX_CD')} {_fr_state(frs[0])}" if frs else "No FR"
+    return ("Q", f"{HOLD_MARK}: OPEX = AOR {code}{more} {acur} {av:,.2f} ({fr}, Asset not settled)")
+
+
+def build_aor_rows(vsl, min_dm, max_dm):
+    """선박 AOR 탭(SP_GET_AOR) — AOR 일자 창보다 1개월씩 넓게 조회, 창 판정은 aor_tab_judge."""
+    fm, to = _ym_shift(min_dm, -AORTAB_BACK - 1), _ym_shift(max_dm, AORTAB_FWD + 1)
+    r = select("PKG_CO_OPEX", "SP_GET_AOR", {"FM_DT": fm + "01", "TO_DT": to + "31", "VSL_CD": vsl, "STATUS": ""})
+    if not isinstance(r, dict) or not isinstance(r.get("P_RS"), list):
+        raise RuntimeError("SP_GET_AOR 응답에 P_RS 없음")
+    return r["P_RS"]
+
+
 def hold_verdict(line, hold_rmk):
     """사람확인필요(Q) 단독 판정(순수). returns (verdict, key, note, 기입할 리마크|None). verdict=hold(게이트 '지적' 반영)."""
     prev = str(line.get("RJT_RMK") or "").strip()
@@ -1280,7 +1382,7 @@ def run(vsl):
         warns.append(f"관리비 계약표에 '{vname or vsl}' 없음 → C 미검사")
 
     print(f"=== SOA 2차 검증 [{vsl}] {'VERIFY(리젝체크+리마크 실기입)' if VERIFY else 'DRY(0 write)'} ===")
-    print(f"   SL_TP={SL_TP}({DEPT_LABEL[SL_TP]}) · SL_DM {FM_DM}~{TO_DM} · STATUS=S · 항목: A.Operational AOR · B.외화 환율(≥120%) · C.관리비 SMA · D.NRC · E.중복 인보이스 · L.같은 SOA 중복 · J.첨부 AOR 번호 · K.견적서 · H.12xxxx→Pre-delivery · M.070310→Pre-delivery 리젝 · I.적요요약\n")
+    print(f"   SL_TP={SL_TP}({DEPT_LABEL[SL_TP]}) · SL_DM {FM_DM}~{TO_DM} · STATUS=S · 항목: A.Operational AOR · B.외화 환율(≥120%) · C.관리비 SMA · D.NRC · E.중복 인보이스 · L.같은 SOA 중복 · J.첨부 AOR 번호 · K.견적서 · H.12xxxx→Pre-delivery · M.070310→Pre-delivery 리젝 · P.AOR Req No→OPEX 리젝 · ②OPEX=AOR탭 미정산 사람확인 · I.적요요약\n")
     hdr = select("PKG_CO_SLIP_EX", "SP_GET_SOA",
                  {"VSL_CD": vsl, "FM_DM": FM_DM, "TO_DM": TO_DM, "SOA_OW_COMP_ID": "", "VSL_STATUS": "1"})
     rows = [r for r in (hdr.get("P_RS", []) or [])
@@ -1297,6 +1399,27 @@ def run(vsl):
     predel = []
     dup_idx = None
     fr_rows = None
+    aor_rows = None
+
+    def _fr():
+        nonlocal fr_rows
+        if fr_rows is None:
+            dms = sorted(str(x.get("SL_DM") or FM_DM) for x in rows)
+            try:
+                fr_rows = build_fr_rows(vsl, dms[0], dms[-1])
+            except BaseException as e:
+                fr_rows = False; warns.append(f"비용청구 조회 실패 → 070310·AOR→OPEX(P·②) 미검사: {str(e)[:40]}")
+        return fr_rows
+
+    def _aor():
+        nonlocal aor_rows
+        if aor_rows is None:
+            dms = sorted(str(x.get("SL_DM") or FM_DM) for x in rows)
+            try:
+                aor_rows = build_aor_rows(vsl, dms[0], dms[-1])
+            except BaseException as e:
+                aor_rows = False; warns.append(f"AOR 탭 조회 실패 → ②(OPEX=AOR 금액) 미검사: {str(e)[:40]}")
+        return aor_rows
 
     for r in sorted(rows, key=lambda x: x.get("SL_DM") or ""):
         sx = r.get("SX_CD")
@@ -1360,28 +1483,38 @@ def run(vsl):
                 aordoc = (aordoc or []) + aordoc_pre
             tko = None
             if TKO_MODE == "1" and is_tko(l):
-                if fr_rows is None:
-                    dms = sorted(str(x.get("SL_DM") or FM_DM) for x in rows)
-                    try:
-                        fr_rows = build_fr_rows(vsl, dms[0], dms[-1])
-                    except BaseException as e:
-                        fr_rows = False; warns.append(f"비용청구 조회 실패 → 070310 미검사: {str(e)[:40]}")
-                if fr_rows is not False:
+                if _fr() is not False:
                     tko = tko_judge(l, fr_rows)
             if tko and tko[0] in ("M", "N"):
                 aordoc = tko_merge(aordoc, tko)
+            aortab = None
+            if AORTAB_MODE == "1" and _is_opex_debit(l) and not (TKO_MODE == "1" and is_tko(l)) \
+                    and not any(t == "F" for t, _ in (aordoc or [])):
+                _ref1 = str(l.get("REF_NO") or "").strip().upper()
+                aorref = None
+                try:
+                    frs1 = _fr() if AOR_FR_NO.match(_ref1) else None
+                    aorref = aor_ref_judge(l, vsl, frs1 or None, aor_lookup)
+                except BaseException as e:
+                    warns.append(f"{sx} s{l.get('SX_SEQ')} AOR→OPEX(P) 검사 예외: {str(e)[:40]}")
+                if aorref:
+                    aordoc = (aordoc or []) + [aorref]
+                elif str(l.get("EXP_CD") or "").strip() not in AORTAB_EXCL_EXP \
+                        and _aor() is not False and _fr() is not False:
+                    aortab = aor_tab_judge(l, vsl, str(r.get("SL_DM") or ""), aor_rows, fr_rows)
             if str(l.get("SX_SEQ")) in ssd:
                 _a, _inv = ssd[str(l.get("SX_SEQ"))]
                 aordoc = (aordoc or []) + [("L", f"{SAMESOA_REMARK_PREFIX}: {_inv} = s{_a}")]
             lj = tko_clean_prev(l, tko)
             verdict, aor, note, rmk = judge_line(lj, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, aordoc)
             hold_rmk = None
-            if tko and tko[0] == "Q":
+            hold = tko if (tko and tko[0] == "Q") else aortab
+            if hold:
                 if verdict in ("pass", "skip"):
-                    verdict, aor, note, hold_rmk = hold_verdict(l, tko[1])
-                    aor = aor or "070310"
+                    verdict, aor, note, hold_rmk = hold_verdict(l, hold[1])
+                    aor = aor or ("070310" if hold is tko else "AOR-TAB")
                 else:
-                    verdict, aor, note, rmk = judge_line(l, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, (aordoc or []) + [tko])
+                    verdict, aor, note, rmk = judge_line(l, aor_lookup, SL_TP, fx_lookup, mf, nrc, dup, (aordoc or []) + [hold])
             if verdict == "skip":
                 continue
             n["aor"] += 1; n[verdict] += 1

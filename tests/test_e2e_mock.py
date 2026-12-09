@@ -46,6 +46,8 @@ class FakeSvms:
             return {"P_RS": [{"SX_CD": SX, "STATUS": self.status}], "P_RS_D": copy.deepcopy(list(self.lines.values()))}
         if proc == "SP_GET_AOR":
             cd = prm.get("AOR_CD")
+            if not cd:   # 선박 AOR 탭 조회(OPEX=AOR 금액 대조) — 이 목업엔 AOR 없음
+                return {"P_RS": []}
             return {"P_RS": [{"AOR_CD": cd, "DEPT_CD": "O" if cd.endswith("0001") else "T"}]}
         if proc == "SP_GET_EX_RATE":   # 1 EUR = 1600/1400 USD
             return {"P_RS": [{"CUR_CD": prm.get("CUR_CD"), "EX_RATE": 1600, "EX_UNIT": 1, "EX_RATE_USD": 1400}]}
@@ -94,9 +96,9 @@ class E2E(unittest.TestCase):
 
     def stage2_fake(self):
         return FakeSvms([
-            line("0001", REF_NO="ABCDCA2609010001"),                               # A: Operational AOR
+            line("0001", REF_NO="ABCDCA2609010001", SOA_OPEX_TP="A"),              # A: Operational AOR
             line("0002", SOA_CUR_CD="EUR", SOA_AMT=100, AMT_USD=200),               # B: FX 175% of reference
-            line("0003", REF_NO="ABCDCA2609010002"),                               # Technical AOR → pass
+            line("0003", REF_NO="ABCDCA2609010002", SOA_OPEX_TP="A"),              # Technical AOR → pass
             line("0004", SOA_CUR_CD="EUR", SOA_AMT=100, AMT_USD=115),               # within 120% → pass
         ])
 
@@ -108,8 +110,9 @@ class E2E(unittest.TestCase):
         self.assert_allowed(fake)
         for proc in ("SP_GET_AOR", "SP_GET_EX_RATE"):
             self.assertIn(proc, {c[1] for c in fake.calls})
-        # Fund Request is a remittance document, not a cost record — never compared for duplicates.
-        self.assertNotIn("SP_GET_OPEX", {c[1] for c in fake.calls})
+        # Fund Request is a remittance document, not a cost record — never compared for duplicates
+        # (it is read only to tell whether an AOR was already settled as Asset).
+        self.assertNotIn("Duplicate invoice", out)
 
         rc, out = self.run_cli(fake, "stage2", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")
         self.assertEqual(rc, 0, out)
@@ -121,6 +124,15 @@ class E2E(unittest.TestCase):
         n = len(fake.saves)
         rc, out = self.run_cli(fake, "stage2", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")
         self.assertEqual(rc, 0, out); self.assertEqual(len(fake.saves), n)           # second run writes nothing
+
+    def test_stage2_aor_req_no_on_opex_line(self):
+        # Cat-II OPEX but AOR Req No is an AOR number in the ledger -> reject "AOR filed as OPEX"
+        fake = FakeSvms([line("0001", REF_NO="ABCDCA2609010002")])
+        rc, out = self.run_cli(fake, "stage2", "--vessel", VSL, "--from", "202601", "--to", "202612", "--save")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(fake.lines["0001"]["RJT_RMK"].startswith("AOR filed as OPEX: Req No ABCDCA2609010002 is AOR"))
+        self.assert_allowed(fake)
+
 
     def test_unknown_vessel_code_refused(self):
         fake = self.stage2_fake()

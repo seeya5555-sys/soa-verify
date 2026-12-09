@@ -419,5 +419,38 @@ class T(unittest.TestCase):
         self.assertLessEqual(len(r), 200)
 
 
+class TestAorFiledAsOpex(unittest.TestCase):
+    """P: REF_NO 가 AOR 비용청구/CA → 리젝 · ②: OPEX 금액 = AOR 탭 미정산 AOR → 사람확인필요(리젝 없음)."""
+    FR_A = {"OPEX_CD": "ABCDCO2609280002", "OPEX_TP": "A", "STATUS": "C", "REF_NO": "ABCDCA2609250001", "AMT": 5000,
+            "SX_CD": "X"}
+    FR_O = {"OPEX_CD": "ABCDCO2609010009", "OPEX_TP": "O", "STATUS": "C", "AMT": 5000}
+    AOR1 = {"AOR_CD": "ABCDCA2607270001", "AOR_DT": "20260727", "STATUS": "C", "AMT": 11840, "CUR_CD": "USD",
+            "OPEX_NO": "ABCDCO2607280001"}
+    FR1 = {"OPEX_CD": "ABCDCO2607280001", "OPEX_TP": "A", "STATUS": "D", "RMT_YN": "N", "REF_NO": "ABCDCA2607270001",
+           "AMT": 11840, "SX_CD": None}
+
+    def L(self, **kw):
+        d = {"SX_SEQ": "0001", "SOA_TP": "D", "SOA_OPEX_TP": "O", "EXP_CD": "021406", "SOA_CUR_CD": "USD",
+             "RJT_YN": "N", "CFM_YN": "Y"}
+        d.update(kw); return d
+
+    def test_rule_p(self):
+        l = self.L(REF_NO="ABCDCO2609280002", AMT_USD=5000, SOA_AMT=5000)
+        p = S2.aor_ref_judge(l, "ABCD", [self.FR_A], lk)
+        self.assertEqual(p, ("P", "AOR filed as OPEX: Req No ABCDCO2609280002 is AOR (ABCDCA2609250001) - pls change Cat-II to AOR"))
+        self.assertEqual(S2.judge_line(l, lk, "05", aordoc=[p])[0], "reject")
+        self.assertIsNone(S2.aor_ref_judge(self.L(REF_NO="ABCDCO2609010009"), "ABCD", [self.FR_O], lk))   # 비-AOR CO 미적중
+        self.assertEqual(S2.aor_ref_judge(self.L(REF_NO="ABCDCA2609010001"), "ABCD", [], lk)[0], "P")
+
+    def test_rule_hold(self):
+        l = self.L(SOA_AMT=11840, AMT_USD=11840)
+        q = S2.aor_tab_judge(l, "ABCD", "202609", [self.AOR1], [self.FR1])
+        self.assertEqual(q, ("Q", "사람확인필요: OPEX = AOR ABCDCA2607270001 USD 11,840.00 (FR ABCDCO2607280001 Draft, Asset not settled)"))
+        self.assertTrue(S2.is_hold_line({"RJT_YN": "N", "RJT_RMK": q[1]}))
+        self.assertIsNone(S2.aor_tab_judge(l, "ABCD", "202609", [self.AOR1], [dict(self.FR1, SX_CD="X")]))   # 정산됨
+        self.assertIsNone(S2.aor_tab_judge(dict(l, EXP_CD="080101"), "ABCD", "202609", [self.AOR1], [self.FR1]))
+        self.assertIsNone(S2.aor_tab_judge(self.L(SOA_AMT=11840.01, AMT_USD=11840.01), "ABCD", "202609", [self.AOR1], [self.FR1]))
+
+
 if __name__ == "__main__":
     unittest.main()

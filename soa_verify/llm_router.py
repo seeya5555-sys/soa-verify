@@ -3,10 +3,16 @@ import json
 import os
 import re
 import subprocess
+import sys
+
+class M:
+    CLAUDE_LIGHT = 'claude-haiku-5-5'
+    OPENAI_LIGHT = 'gpt-6-luna'
 
 
-CLAUDE_LIGHT_MODEL = os.environ.get("SOA_CLAUDE_REVIEW_MODEL", "claude-haiku-5-5")
-OPENAI_LIGHT_MODEL = os.environ.get("SOA_OPENAI_REVIEW_MODEL", "openai/gpt-6-luna")
+CLAUDE_LIGHT_MODEL = os.environ.get("SOA_CLAUDE_REVIEW_MODEL", M.CLAUDE_LIGHT)
+OPENAI_LIGHT_DEFAULT = "openai/" + M.OPENAI_LIGHT
+OPENAI_LIGHT_MODEL = os.environ.get("SOA_OPENAI_REVIEW_MODEL", OPENAI_LIGHT_DEFAULT)
 LLM_ERROR = {"_llm_error": True}
 
 

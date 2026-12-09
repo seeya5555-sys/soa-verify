@@ -1,6 +1,6 @@
 # soa-verify — SVMS SOA 1·2단계 검증
 
-> 최신 업데이트: 2026-11-12 — 2차 검증에 **같은 SOA 안 중복**, **첨부 AOR 번호 불일치**, **견적서 첨부** 점검 추가 · 1차 다쪽 PDF 뒤쪽 스캔 페이지 OCR 보강
+> 최신 업데이트: 2026-12-09 — 2차 검증에 **AOR을 OPEX로 정산**(AOR Req No가 AOR 비용청구 번호면 리젝 · OPEX 금액이 미정산 AOR과 같으면 사람확인필요) 점검 추가
 
 SVMS의 **SOA(Statement of Account) 라인 금액을 첨부 인보이스와 대조**해서, 라인별로 confirm 체크 또는 리젝 체크+리마크를 달아주는 도구입니다. 각자 PC의 Claude Code에서 실행합니다.
 
@@ -49,6 +49,8 @@ Claude Code에서는 저장소를 연 뒤 "SOA 1단계 검증 돌려줘"라고 �
 - **견적서 첨부**: 첨부 문서 제목이 Quotation/Quote #/Proforma이고 어느 쪽에도 Invoice·Debit note 제목이 없으면 리젝 + `Quotation attached: no invoice - pls attach invoice`
 - **Pre-delivery 계정**: 비용코드 12xxxx(초도 계정)인데 CAT-II가 OPEX/AOR이면 리젝 + `Cat-II should be Pre-delivery: EXP <코드> is pre-delivery account - pls change Cat-II to Pre-delivery` (Cat-II를 직접 바꾸지는 않음)
 - **선박인수비용(070310)**: CAT-II를 비용청구(Fund Request)의 카테고리와 대조. OPEX는 항상 불가. 비용청구가 TECH-AOR-AOR면 CAT-II는 AOR, TECH-PRE DELIVERY이거나 비용청구가 없으면 Pre-delivery여야 하고, 다르면 리젝 + `Category is "AOR"` 또는 `Category is "Pre-delivery"`. 매칭이 애매하면(AOR 번호는 있는데 금액이 다름, 같은 금액 AOR 여러 건 등) 리젝 체크 없이 리마크에 `사람확인필요: …`만 남기고 컨펌을 풀어 승인을 막음 (끄기: `SOA_STAGE2_TKO=0`)
+- **AOR을 OPEX로 정산(AOR Req No)**: CAT-II가 OPEX인 Debit 라인의 AOR Req No가 같은 선박의 AOR 비용청구 번호(비용청구 카테고리 AOR)이거나 AOR 원장에 있는 AOR 번호면 리젝 + `AOR filed as OPEX: Req No <번호> is AOR (<AOR No>) - pls change Cat-II to AOR`. AOR이 아닌 일반 비용청구 번호가 적혀 있으면 걸지 않음. 위의 "AOR을 OPEX로 상신"(첨부 문서)에 이미 걸린 줄은 중복으로 걸지 않음
+- **AOR을 OPEX로 정산(금액)**: CAT-II가 OPEX인 Debit 라인 금액이 같은 선박 AOR 탭의 확정(C) AOR 금액과 정확히 같고(허용오차 0, USD AOR은 라인 USD 환산액, 외화 AOR은 같은 통화 라인 금액으로 비교), AOR 일자가 SOA 월 기준 6개월 전~1개월 후이며, 그 AOR의 비용청구가 없거나 아직 SOA Asset으로 정산되지 않았으면 리젝 체크 없이 `사람확인필요: OPEX = AOR <AOR No> <통화> <금액> (FR <비용청구> Draft|Approved|Paid 또는 No FR, Asset not settled)`만 남기고 컨펌을 풀어 승인을 막음. 관리비(080101)·선박인수비용(070310) 줄은 제외 (두 항목 끄기: `SOA_STAGE2_AORTAB=0`)
 - **인보이스 적요 요약**: Debit 라인 첨부를 읽어 무엇에 대한 청구인지 한 줄로 요약해, 관리사가 쓴 Remark는 그대로 두고 뒤에 ` | 적요: …`를 덧붙입니다. 기술명칭·장비/모델명은 영어, 연결부만 한글(예: `FORWARDING COST | 적요: Local control valve 등 선용품 Air freight (Incheon→Dubai), customs clearance 포함`)
   - 텍스트로 품목을 못 찾은 라인(스캔본 등)만 첨부 앞 2페이지를 이미지로 다시 읽음
   - 첨부에 품목 설명이 아예 없으면 비워둠 → 직접 열어서 확인
@@ -56,7 +58,7 @@ Claude Code에서는 저장소를 연 뒤 "SOA 1단계 검증 돌려줘"라고 �
   - 같은 첨부는 요약을 캐시해 재호출하지 않음. `SOA_STAGE2_SUMMARY=0`이면 끔, `SOA_STAGE2_SUMMARY_VISION=0`이면 이미지 재판독만 끔
   - ⚠️ 출금 전표 라인 적요가 SOA Remark를 복사해 가므로, 승인 후 전표 적요에도 그대로 들어갑니다. 저장하면 SOA 헤더의 상태일자·수정자가 본인 계정으로 바뀝니다
 - 1단계가 단 리젝 리마크(`Cost no match …`)가 있으면 덮어쓰지 않고 2단계 사유를 ` | `로 덧붙임. 관리사·사람이 쓴 리마크는 보존
-- 리젝 사유가 여러 개면 리마크에 전부 ` | `로 이어서 남김(NRC → 중복 → 같은 SOA 중복 → AOR을 OPEX로 → 첨부 AOR 번호 → 견적서 → AOR 인보이스 번호 → Pre-delivery → Operational AOR → 관리비 → 환율 순, 240자 넘으면 숫자 유지 축약)
+- 리젝 사유가 여러 개면 리마크에 전부 ` | `로 이어서 남김(NRC → 중복 → 같은 SOA 중복 → AOR을 OPEX로(첨부 → Req No) → 첨부 AOR 번호 → 견적서 → AOR 인보이스 번호 → Pre-delivery → Operational AOR → 관리비 → 환율 순, 240자 넘으면 숫자 유지 축약)
 - AOR·환율 조회 실패가 1건이라도 있으면 아무것도 기입하지 않고 "확인필요"로만 보고합니다. 이미 리젝된 라인·관리사 재상신 라인의 리마크는 덮어쓰지 않습니다.
 ```bash
 python3 -m soa_verify stage2 --vessel ABCD --from 202601 --to 202612 --dept 05          # 미리보기
